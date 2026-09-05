@@ -267,89 +267,132 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
         
         setShowConfirmation(confirmSetting !== false);
 
-        let licenseOwnerDisplayName = "Unknown";
-        let isCurrentUser = false;
-        let foundOwnerId: string | null = null;
-        let foundOwnerIsLocal = false;
-        
-        if (ownerData && ownerData.last_owner) {
-            const id = ownerData.last_owner;
-            foundOwnerId = id;
-            
-            if (currentUser && id === currentUser.steamid) {
-                licenseOwnerDisplayName = "You";
-                isCurrentUser = true;
-            } else {
-                const localUser = allUsers.find(u => u.steamid === id);
-                if (localUser) {
-                    licenseOwnerDisplayName = localUser.personaName;
-                    foundOwnerIsLocal = true;
-                } else {
-                    licenseOwnerDisplayName = id;
-                    
-                    fetchNoCors(`https://steamcommunity.com/profiles/${id}/?xml=1`)
-                        .then(async res => {
-                            if (signal.aborted) return;
-                            if (res.ok) {
-                                const text = await res.text();
-                                const nameMatch = text.match(/<steamID><!\[CDATA\[(.*?)\]\]><\/steamID>/) || text.match(/<steamID>(.*?)<\/steamID>/);
-                                if (nameMatch && nameMatch[1]) {
-                                     const newName = nameMatch[1];
-                                     setOwnerName(prev => prev?.startsWith('7656') ? newName : prev);
-                                }
-                            }
-                        })
-                        .catch(() => {});
+        const appIdNumber = Number(appId);
+
+        // --- Determine the current user's actual license status from the Steam client ---
+        // appmanifest's LastOwner and localconfig's PlayTime are stale signals: they
+        // change whenever ANY local user launches or has ever played the game, so they
+        // cannot tell "owns the license" apart from "played once via family sharing".
+        // appDetailsStore knows the real answer for the currently logged-in user.
+        let canPlayWithOwnLicense = false;
+        let details: any = null;
+        if (!Number.isNaN(appIdNumber)) {
+            // Details may not be loaded yet right after opening the page; retry briefly.
+            for (let attempt = 0; attempt < 6; attempt++) {
+                if (signal.aborted) return;
+                details = (window.appDetailsStore as any)?.GetAppDetails?.(appIdNumber) ?? null;
+                if (details) break;
+                await new Promise((resolve) => setTimeout(resolve, 300));
+            }
+        }
+        if (details) {
+            // bIsSubscribedTo: current user holds a license (own or borrowed).
+            // EAppOwnershipFlags.Borrowed == 32: the license is borrowed via family sharing.
+            const borrowedFlag = 32;
+            canPlayWithOwnLicense = !!details.bIsSubscribedTo && !(details.eAppOwnershipFlags & borrowedFlag);
+        }
+
+        // --- Find the real license owner(s) ---
+        // SteamClient.FamilySharing.GetAvailableLenders returns the steamids of the
+        // accounts that actually own this game's license (can lend it out).
+        let lenderIds: string[] = [];
+        try {
+            const lenders: Array<{ steamid: string }> = Number.isNaN(appIdNumber)
+                ? []
+                : await (SteamClient as any)?.FamilySharing?.GetAvailableLenders?.(appIdNumber) ?? [];
+            lenderIds = (lenders || []).map((l) => String(l.steamid));
+        } catch {
+            lenderIds = [];
+        }
+
+        if (signal.aborted) return;
+
+        const otherLocalPlayers: SteamUser[] = [];
+        let firstOtherLocalPlayer: SteamUser | null = null;
+        for (const id of localOwnersIds || []) {
+            const user = allUsers.find(u => u.steamid === id);
+            if (user) {
+                if (currentUser && user.steamid === currentUser.steamid) continue;
+                otherLocalPlayers.push(user);
+                if (!firstOtherLocalPlayer) {
+                    firstOtherLocalPlayer = user;
                 }
             }
         }
-        
-        if (isCurrentUser) return;
+
+        // Candidate targets, in priority order:
+        // 1. A local account that actually owns the license (from family sharing data)
+        // 2. appmanifest LastOwner - only useful if it is NOT the current user
+        //    (it flips to whoever launched the game last, borrowed or not)
+        // 3. The account that installed the game
+        // 4. Another local account that has played this game
+        let target: SteamUser | null =
+            lenderIds
+                .map((id) => allUsers.find((u) => u.steamid === id))
+                .find((u): u is SteamUser => !!u && (!currentUser || u.steamid !== currentUser.steamid)) ?? null;
+
+        if (!target) {
+            const lastOwnerId = ownerData?.last_owner;
+            if (lastOwnerId && (!currentUser || lastOwnerId !== currentUser.steamid)) {
+                target = allUsers.find((u) => u.steamid === lastOwnerId) ?? null;
+            }
+        }
+
+        if (!target) {
+            const installedById = ownerData?.installed_by;
+            if (installedById && (!currentUser || installedById !== currentUser.steamid)) {
+                target = allUsers.find((u) => u.steamid === installedById) ?? null;
+            }
+        }
+
+        if (!target) {
+            target = firstOtherLocalPlayer;
+        }
+
+        // Show the switcher whenever the current user does not hold their own license
+        // for this game (no license at all, or borrowing it via family sharing) and we
+        // found another local account to switch to. Previously this was hidden if the
+        // current user had ever played the game or happened to be the manifest's
+        // LastOwner, which incorrectly suppressed the button in those cases.
+        if (canPlayWithOwnLicense || !target) return;
+
+        // Info line: display name for the license owner
+        const ownerIdForDisplay = lenderIds.find((id) => (!currentUser || id !== currentUser.steamid) && allUsers.some((u) => u.steamid === id))
+            ?? ownerData?.last_owner
+            ?? target.steamid;
+        let licenseOwnerDisplayName: string;
+        if (currentUser && ownerIdForDisplay === currentUser.steamid) {
+            licenseOwnerDisplayName = "You";
+        } else {
+            const localUser = allUsers.find((u) => u.steamid === ownerIdForDisplay);
+            if (localUser) {
+                licenseOwnerDisplayName = localUser.personaName;
+            } else {
+                licenseOwnerDisplayName = ownerIdForDisplay;
+                // Try to resolve a remote owner's persona name
+                fetchNoCors(`https://steamcommunity.com/profiles/${ownerIdForDisplay}/?xml=1`)
+                    .then(async res => {
+                        if (signal.aborted) return;
+                        if (res.ok) {
+                            const text = await res.text();
+                            const nameMatch = text.match(/<steamID><!\[CDATA\[(.*?)\]\]><\/steamID>/) || text.match(/<steamID>(.*?)<\/steamID>/);
+                            if (nameMatch && nameMatch[1]) {
+                                 const newName = nameMatch[1];
+                                 setOwnerName(prev => prev?.startsWith('7656') ? newName : prev);
+                            }
+                        }
+                    })
+                    .catch(() => {});
+            }
+        }
 
         if (licenseOwnerDisplayName === "Unknown") return;
 
         setOwnerName(licenseOwnerDisplayName);
-
-        const playerNames: string[] = [];
-        let firstLocalPlayer: SteamUser | null = null;
-        let currentUserCanPlay = false;
-
-        if (localOwnersIds && localOwnersIds.length > 0) {
-            for (const id of localOwnersIds) {
-                const user = allUsers.find(u => u.steamid === id);
-                if (user) {
-                     if (currentUser && user.steamid === currentUser.steamid) {
-                         currentUserCanPlay = true;
-                     } else {
-                         playerNames.push(user.personaName);
-                         if (!firstLocalPlayer) {
-                             firstLocalPlayer = user;
-                         }
-                     }
-                }
-            }
-        }
-
-        if (currentUserCanPlay) return;
-        setLocalPlayers(playerNames);
-        
-        if (firstLocalPlayer) {
-            setTargetId(firstLocalPlayer.steamid);
-            setTargetName(firstLocalPlayer.personaName);
-            setTargetAccountName(firstLocalPlayer.accountName);
-        } else if (foundOwnerId && foundOwnerIsLocal) {
-            const ownerUser = allUsers.find(u => u.steamid === foundOwnerId);
-            if (ownerUser) {
-                setTargetId(ownerUser.steamid);
-                setTargetName(ownerUser.personaName);
-                setTargetAccountName(ownerUser.accountName);
-            }
-        } else {
-            setTargetId(null);
-            setTargetName(null);
-            setTargetAccountName(null);
-        }
-
+        setLocalPlayers(otherLocalPlayers.map((u) => u.personaName));
+        setTargetId(target.steamid);
+        setTargetName(target.personaName);
+        setTargetAccountName(target.accountName);
         setShouldShow(true);
 
       } catch (e) {
