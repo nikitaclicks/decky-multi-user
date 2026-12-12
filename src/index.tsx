@@ -27,7 +27,7 @@ const getUsers = callable<[], SteamUser[]>("get_users");
 const getCurrentUser = callable<[], SteamUser | null>("get_current_user");
 const getGameOwner = callable<[string], { last_owner?: string; installed_by?: string } | null>("get_game_owner");
 const getLocalOwners = callable<[string], string[]>("get_local_owners");
-const switchUser = callable<[string, string, string?, boolean?], { success: boolean; error?: string }>("switch_user");
+const switchUser = callable<[string, string, string?], { success: boolean; error?: string }>("switch_user");
 
 // Check for pending game launch - called when frontend loads
 const triggerPendingLaunch = callable<[], void>("trigger_pending_launch");
@@ -38,7 +38,6 @@ const setSetting = callable<[string, any], boolean>("set_setting");
 
 // Settings keys
 const SETTING_SHOW_CONFIRMATION = "show_switch_confirmation";
-const SETTING_SWITCH_OFFLINE = "switch_offline";
 
 function Content() {
   const [users, setUsers] = useState<SteamUser[]>([]);
@@ -47,22 +46,19 @@ function Content() {
   const [errorHeader, setErrorHeader] = useState<string | null>(null);
   const [switching, setSwitching] = useState(false);
   const [showConfirmation, setShowConfirmation] = useState(true);
-  const [switchOffline, setSwitchOffline] = useState(true);
 
   const loadUsers = async () => {
     setLoading(true);
     setErrorHeader(null);
     try {
-      const [usersData, currentUserData, confirmationSetting, offlineSetting] = await Promise.all([
+      const [usersData, currentUserData, confirmationSetting] = await Promise.all([
         getUsers(),
         getCurrentUser(),
-        getSetting(SETTING_SHOW_CONFIRMATION, true),
-        getSetting(SETTING_SWITCH_OFFLINE, true)
+        getSetting(SETTING_SHOW_CONFIRMATION, true)
       ]);
       setUsers(usersData || []);
       setCurrentUser(currentUserData);
       setShowConfirmation(confirmationSetting !== false);
-      setSwitchOffline(offlineSetting !== false);
     } catch (error: any) {
       console.error("[MultiUser] Error loading users:", error);
       setErrorHeader(error?.message || "Failed to load users");
@@ -83,7 +79,7 @@ function Content() {
         await setSetting(SETTING_SHOW_CONFIRMATION, false);
         setShowConfirmation(false);
       }
-      const result = await switchUser(user.steamid, user.accountName, undefined, switchOffline);
+      const result = await switchUser(user.steamid, user.accountName);
       if (result.success) {
         loadUsers();
       } else {
@@ -110,7 +106,7 @@ function Content() {
     showModal(
       <ConfirmModal
         strTitle="Switch User"
-        strDescription={`Switch to ${user.personaName}? Steam will restart${switchOffline ? " in offline mode" : ""}.`}
+        strDescription={`Switch to ${user.personaName}? Steam will restart.`}
         strOKButtonText="Switch"
         strCancelButtonText="Cancel"
         onOK={() => doSwitch(user)}
@@ -139,11 +135,6 @@ function Content() {
   const handleToggleConfirmation = async (checked: boolean) => {
     await setSetting(SETTING_SHOW_CONFIRMATION, checked);
     setShowConfirmation(checked);
-  };
-
-  const handleToggleOffline = async (checked: boolean) => {
-    await setSetting(SETTING_SWITCH_OFFLINE, checked);
-    setSwitchOffline(checked);
   };
 
   if (loading) {
@@ -246,15 +237,6 @@ function Content() {
           onChange={handleToggleConfirmation}
         />
       </PanelSectionRow>
-
-      <PanelSectionRow>
-        <ToggleField
-          label="Switch in offline mode"
-          description="Start the target account in Steam offline mode"
-          checked={switchOffline}
-          onChange={handleToggleOffline}
-        />
-      </PanelSectionRow>
     </PanelSection>
   );
 }
@@ -267,7 +249,6 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
   const [localPlayers, setLocalPlayers] = useState<string[]>([]);
   const [shouldShow, setShouldShow] = useState<boolean>(false);
   const [showConfirmation, setShowConfirmation] = useState<boolean>(true);
-  const [switchOffline, setSwitchOffline] = useState<boolean>(true);
   const [isSwitching, setIsSwitching] = useState<boolean>(false);
 
   useEffect(() => {
@@ -276,17 +257,15 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
     const fetchOwner = async () => {
       try {
         setShouldShow(false);
-        const [ownerData, currentUser, allUsers, localOwnersIds, confirmSetting, offlineSetting] = await Promise.all([
+        const [ownerData, currentUser, allUsers, localOwnersIds, confirmSetting] = await Promise.all([
             getGameOwner(appId),
             getCurrentUser(),
             getUsers(),
             getLocalOwners(appId),
-            getSetting(SETTING_SHOW_CONFIRMATION, true),
-            getSetting(SETTING_SWITCH_OFFLINE, true)
+            getSetting(SETTING_SHOW_CONFIRMATION, true)
         ]);
 
         setShowConfirmation(confirmSetting !== false);
-        setSwitchOffline(offlineSetting !== false);
 
         const appIdNumber = Number(appId);
 
@@ -434,7 +413,7 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
             setShowConfirmation(false);
           }
           setIsSwitching(true);
-          switchUser(targetId, targetAccountName, appId, switchOffline);
+          switchUser(targetId, targetAccountName, appId);
         } catch (e) {
           console.error("[MultiUser] Switch exception:", e);
           setIsSwitching(false);
@@ -449,7 +428,7 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
       showModal(
         <ConfirmModal
             strTitle="Switch Account"
-            strDescription={`Switch to ${targetName} to play this game? Steam will restart${switchOffline ? " in offline mode" : ""} and launch the game.`}
+            strDescription={`Switch to ${targetName} to play this game? Steam will restart and launch the game.`}
             strOKButtonText="Switch User & Play"
             strCancelButtonText="Cancel"
             onOK={() => doSwitchAndPlay()}

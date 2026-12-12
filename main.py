@@ -335,8 +335,12 @@ class Plugin:
                 f"Switching to user: {username} (steamid: {steamid}, offline: {offline})"
             )
 
-            # Stop Steam first: a graceful shutdown rewrites loginusers.vdf and
-            # would overwrite the offline flags we are about to set.
+            # Stable mode: always start the target online. Forced offline starts
+            # strand Steam at the login screen when the account has no offline
+            # ticket. Offline is left to Steam's own "Go Offline" action.
+            offline = False
+
+            # Stop Steam first: a graceful shutdown rewrites loginusers.vdf.
             session_env = self._read_session_env()
             await self._stop_steam()
 
@@ -379,6 +383,20 @@ class Plugin:
                 with open(self.LOGINUSERS_VDF, 'r', encoding='utf-8') as f:
                     content = f.read()
                 
+                # Stable mode starts online: clear offline flags for every account.
+                content = re.sub(
+                    r'("WantsOfflineMode"\s+)"[^"]*"',
+                    r'\1"0"',
+                    content,
+                    flags=re.IGNORECASE
+                )
+                content = re.sub(
+                    r'("SkipOfflineModeWarning"\s+)"[^"]*"',
+                    r'\1"0"',
+                    content,
+                    flags=re.IGNORECASE
+                )
+
                 # Reset all mostrecent and AllowAutoLogin to "0"
                 content = re.sub(
                     r'("mostrecent"\s+)"1"',
