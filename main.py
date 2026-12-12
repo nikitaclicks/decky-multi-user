@@ -333,7 +333,12 @@ class Plugin:
             decky.logger.info(
                 f"Switching to user: {username} (steamid: {steamid}, offline: {offline})"
             )
-            
+
+            # Stop Steam first: a graceful shutdown rewrites loginusers.vdf and
+            # would overwrite the offline flags we are about to set.
+            session_env = self._read_session_env()
+            await self._stop_steam()
+
             if self.REGISTRY_VDF.exists():
                 decky.logger.info(f"Modifying registry.vdf at {self.REGISTRY_VDF}")
                 with open(self.REGISTRY_VDF, 'r', encoding='utf-8') as f:
@@ -423,7 +428,7 @@ class Plugin:
                 except Exception as e:
                     decky.logger.warn(f"Failed to chown loginusers.vdf: {e}")
             
-            return await self.restart_steam(appid, username, offline)
+            return await self._start_steam(appid, offline, session_env)
 
         except Exception as e:
             decky.logger.error(f"Error switching user: {e}")
@@ -494,13 +499,13 @@ class Plugin:
                 )
             await asyncio.sleep(1)
 
-    async def restart_steam(self, appid: str = None, username: str = None, offline: bool = False):
-        """Restart Steam to apply user changes. Optionally launch a game."""
+    async def _start_steam(self, appid: str = None, offline: bool = False, session_env: dict = None):
+        """Start Steam after the user files have been written. Optionally launch a game."""
         try:
-            decky.logger.info(f"Restarting Steam. AppID to launch: {appid}, offline: {offline}")
+            decky.logger.info(f"Starting Steam. AppID to launch: {appid}, offline: {offline}")
 
-            session_env = self._read_session_env()
-            await self._stop_steam()
+            if session_env is None:
+                session_env = self._read_session_env()
 
             if appid:
                 self._save_pending_launch(appid)
