@@ -197,12 +197,10 @@ class Plugin:
                 timestamp_match = re.search(r'"Timestamp"\s+"([^"]+)"', user_data, re.IGNORECASE)
                 
                 if account_match:
-                    account_name = account_match.group(1).strip()
-                    persona_name = (persona_match.group(1) if persona_match else account_match.group(1)).strip()
                     users.append({
                         'steamid': str(steamid).strip(),
-                        'accountName': account_name,
-                        'personaName': persona_name,
+                        'accountName': account_match.group(1),
+                        'personaName': persona_match.group(1) if persona_match else account_match.group(1),
                         'mostRecent': (recent_match.group(1) == "1") if recent_match else False,
                         'timestamp': int(timestamp_match.group(1)) if timestamp_match else 0
                     })
@@ -333,7 +331,6 @@ class Plugin:
         """Switch to a different Steam user by modifying registry.vdf and loginusers.vdf"""
         try:
             steamid = str(steamid).strip()
-            username = username.strip()
             decky.logger.info(
                 f"Switching to user: {username} (steamid: {steamid}, offline: {offline})"
             )
