@@ -430,32 +430,69 @@ class Plugin:
             decky.logger.exception("Full stack trace:")
             return {"success": False, "error": str(e)}
 
+    async def _stop_steam(self):
+        """Stop every Steam process/wrapper so only one clean instance can start."""
+        subprocess.run(['/usr/bin/steam', '-shutdown'], check=False)
+        await asyncio.sleep(2)
+
+        patterns = [
+            '/usr/bin/bazzite-steam',
+            f'{STEAM_HOME}/.local/share/Steam/steam.sh',
+            f'{STEAM_HOME}/.local/share/Steam/steamrt64/steam',
+            f'{STEAM_HOME}/.local/share/Steam/steamrt64/steamwebhelper',
+            'pressure-vessel',
+        ]
+
+        for sig in ('TERM', 'KILL'):
+            for pattern in patterns:
+                subprocess.run(
+                    ['/usr/bin/pkill', f'-{sig}', '-u', STEAM_USER, '-f', pattern],
+                    check=False,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+            await asyncio.sleep(1)
+
     async def restart_steam(self, appid: str = None, username: str = None, offline: bool = False):
         """Restart Steam to apply user changes. Optionally launch a game."""
         try:
             decky.logger.info(f"Restarting Steam. AppID to launch: {appid}, offline: {offline}")
-            
-            subprocess.run(['killall', '-9', 'steam'], check=False)
-            subprocess.run(['killall', '-9', 'steamwebhelper'], check=False)
-            
-            await asyncio.sleep(2)
-            
+
+            await self._stop_steam()
+
             if appid:
                 self._save_pending_launch(appid)
-            
-            cmd = ['/usr/bin/sudo', '-u', STEAM_USER, 'steam']
+
+            try:
+                uid = pwd.getpwnam(STEAM_USER).pw_uid
+            except KeyError:
+                uid = 1000
+
+            env_args = [
+                f'HOME={STEAM_HOME}',
+                f'USER={STEAM_USER}',
+                f'LOGNAME={STEAM_USER}',
+                f'XDG_RUNTIME_DIR=/run/user/{uid}',
+            ]
+            for var in ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS'):
+                value = os.environ.get(var)
+                if value:
+                    env_args.append(f'{var}={value}')
+
+            launcher = '/usr/bin/bazzite-steam' if Path('/usr/bin/bazzite-steam').exists() else 'steam'
+            cmd = ['/usr/bin/sudo', '-u', STEAM_USER, 'env'] + env_args + [launcher]
             if offline:
                 cmd.append('-offline')
 
             decky.logger.info(f"Starting Steam with: {' '.join(cmd)}")
-            subprocess.Popen(cmd, 
-                           stdout=subprocess.DEVNULL, 
+            subprocess.Popen(cmd,
+                           stdout=subprocess.DEVNULL,
                            stderr=subprocess.DEVNULL,
                            start_new_session=True)
-            
+
             decky.logger.info("Steam restart initiated")
             return {"success": True}
-            
+
         except Exception as e:
             decky.logger.error(f"Error restarting Steam: {e}")
             return {"success": False, "error": str(e)}
