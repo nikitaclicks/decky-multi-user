@@ -43,7 +43,10 @@ def get_steam_user():
 
 # Get the Steam user dynamically
 STEAM_USER = get_steam_user()
-STEAM_HOME = Path(f"/home/{STEAM_USER}")
+try:
+    STEAM_HOME = Path(pwd.getpwnam(STEAM_USER).pw_dir)
+except KeyError:
+    STEAM_HOME = Path(f"/home/{STEAM_USER}")
 
 
 def _insert_vdf_fields(block: str, fields: dict) -> str:
@@ -186,7 +189,11 @@ class Plugin:
                 
                 account_match = re.search(r'"AccountName"\s+"([^"]+)"', user_data, re.IGNORECASE)
                 persona_match = re.search(r'"PersonaName"\s+"([^"]+)"', user_data, re.IGNORECASE)
-                recent_match = re.search(r'"mostrecent"\s+"([^"]+)"', user_data, re.IGNORECASE)
+                recent_match = re.search(
+                    r'"(?:mostrecent|AutoLogin)"\s+"([^"]+)"',
+                    user_data,
+                    re.IGNORECASE,
+                )
                 timestamp_match = re.search(r'"Timestamp"\s+"([^"]+)"', user_data, re.IGNORECASE)
                 
                 if account_match:
@@ -379,11 +386,18 @@ class Plugin:
                     content,
                     flags=re.IGNORECASE
                 )
-                
+                content = re.sub(
+                    r'("AutoLogin"\s+)"1"',
+                    r'\1"0"',
+                    content,
+                    flags=re.IGNORECASE
+                )
+
                 def set_user_flags(match):
                     block = match.group(0)
                     block = re.sub(r'("mostrecent"\s+)"0"', r'\1"1"', block, flags=re.IGNORECASE)
                     block = re.sub(r'("AllowAutoLogin"\s+)"0"', r'\1"1"', block, flags=re.IGNORECASE)
+                    block = re.sub(r'("AutoLogin"\s+)"0"', r'\1"1"', block, flags=re.IGNORECASE)
                     block = _set_offline_fields(block, offline)
                     return block
                 
@@ -429,7 +443,7 @@ class Plugin:
             if appid:
                 self._save_pending_launch(appid)
             
-            cmd = ['steam']
+            cmd = ['/usr/bin/sudo', '-u', STEAM_USER, 'steam']
             if offline:
                 cmd.append('-offline')
 
