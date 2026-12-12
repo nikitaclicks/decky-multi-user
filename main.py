@@ -327,21 +327,136 @@ class Plugin:
                 
         return owners
 
+    def _set_offline_only(self, steamid: str, offline: bool):
+        """Toggle the offline flags on one loginusers.vdf block."""
+        if not self.LOGINUSERS_VDF.exists():
+            return
+        with open(self.LOGINUSERS_VDF, 'r', encoding='utf-8') as f:
+            content = f.read()
+
+        def apply(match):
+            return _set_offline_fields(match.group(0), offline)
+
+        content = re.sub(
+            rf'"{steamid}"\s*\{{[^}}]+\}}',
+            apply,
+            content,
+            flags=re.DOTALL,
+        )
+        with open(self.LOGINUSERS_VDF, 'w', encoding='utf-8') as f:
+            f.write(content)
+        try:
+            shutil.chown(self.LOGINUSERS_VDF, user=STEAM_USER, group=STEAM_USER)
+        except Exception as e:
+            decky.logger.warn(f"Failed to chown loginusers.vdf: {e}")
+
+    async def _wait_for_login(self, steamid: str, timeout: int) -> bool:
+        """Wait until Steam's webhelper reports the target account as logged in."""
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            result = subprocess.run(
+                ['/usr/bin/pgrep', '-a', '-x', 'steamwebhelper'],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout
+            if f'--steamid={steamid}' in result:
+                decky.logger.info(f"Steam logged in as {steamid}")
+                return True
+            await asyncio.sleep(2)
+        decky.logger.warn(f"Steam did not log in as {steamid} within {timeout}s")
+        return False
+
+    def _clear_all_offline(self):
+        """Make sure the restored account starts online."""
+        if not self.LOGINUSERS_VDF.exists():
+            return
+        with open(self.LOGINUSERS_VDF, 'r', encoding='utf-8') as f:
+            content = f.read()
+        content = re.sub(
+            r'("WantsOfflineMode"\s+)"[^"]*"', r'\1"0"', content, flags=re.IGNORECASE
+        )
+        content = re.sub(
+            r'("SkipOfflineModeWarning"\s+)"[^"]*"', r'\1"0"', content, flags=re.IGNORECASE
+        )
+        with open(self.LOGINUSERS_VDF, 'w', encoding='utf-8') as f:
+            f.write(content)
+        try:
+            shutil.chown(self.LOGINUSERS_VDF, user=STEAM_USER, group=STEAM_USER)
+        except Exception as e:
+            decky.logger.warn(f"Failed to chown loginusers.vdf: {e}")
+
+    def _restore_backup(self, backup_dir):
+        """Restore loginusers.vdf and registry.vdf from a backup directory."""
+        pairs = (
+            ('loginusers.vdf', self.LOGINUSERS_VDF),
+            ('registry.vdf', self.REGISTRY_VDF),
+        )
+        for name, target in pairs:
+            source = Path(backup_dir) / name
+            if source.exists():
+                shutil.copy2(source, target)
+                try:
+                    shutil.chown(target, user=STEAM_USER, group=STEAM_USER)
+                except Exception as e:
+                    decky.logger.warn(f"Failed to chown {target}: {e}")
+        self._clear_all_offline()
+
+    async def _finish_offline_switch(self, steamid: str, username: str, appid: str, session_env: dict, backup_dir: str):
+        """Phase 2: confirm online login, restart offline, roll back on failure."""
+        try:
+            if not await self._wait_for_login(steamid, 35):
+                decky.logger.error("Online login failed; restoring the previous account")
+                await self._stop_steam()
+                self._restore_backup(backup_dir)
+                self._set_offline_only(steamid, False)
+                await self._start_steam(None, False, session_env, reinject=True)
+                return
+
+            decky.logger.info("Online login confirmed; restarting Steam offline")
+            await self._stop_steam()
+            self._set_offline_only(steamid, True)
+            await self._start_steam(appid, True, session_env, reinject=False)
+
+            if not await self._wait_for_login(steamid, 25):
+                decky.logger.error("Offline login failed; rolling back online")
+                await self._stop_steam()
+                self._restore_backup(backup_dir)
+                self._set_offline_only(steamid, False)
+                await self._start_steam(None, False, session_env, reinject=True)
+                return
+
+            decky.logger.info("Offline switch complete")
+            self._schedule_reinject()
+        except Exception as e:
+            decky.logger.error(f"Error finishing offline switch: {e}")
+            try:
+                await self._stop_steam()
+                self._restore_backup(backup_dir)
+                self._set_offline_only(steamid, False)
+                await self._start_steam(None, False, session_env, reinject=True)
+            except Exception as inner:
+                decky.logger.error(f"Rollback failed: {inner}")
+
     async def switch_user(self, steamid: str, username: str, appid: str = None, offline: bool = True):
         """Switch to a different Steam user by modifying registry.vdf and loginusers.vdf"""
         try:
             steamid = str(steamid).strip()
+            offline_requested = bool(offline)
             decky.logger.info(
-                f"Switching to user: {username} (steamid: {steamid}, offline: {offline})"
+                f"Switching to user: {username} (steamid: {steamid}, offline: {offline_requested})"
             )
 
-            # Stable mode: always start the target online. Forced offline starts
-            # strand Steam at the login screen when the account has no offline
-            # ticket. Offline is left to Steam's own "Go Offline" action.
+            # Phase 1 always starts online so Steam can use its cached login.
             offline = False
 
             # Stop Steam first: a graceful shutdown rewrites loginusers.vdf.
             session_env = self._read_session_env()
+            backup_dir = Path('/tmp') / f'decky-multiuser-backup-{int(time.time())}'
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            for name, source in (('loginusers.vdf', self.LOGINUSERS_VDF), ('registry.vdf', self.REGISTRY_VDF)):
+                if source.exists():
+                    shutil.copy2(source, backup_dir / name)
             await self._stop_steam()
 
             if self.REGISTRY_VDF.exists():
@@ -462,7 +577,16 @@ class Plugin:
                 except Exception as e:
                     decky.logger.warn(f"Failed to chown loginusers.vdf: {e}")
             
-            return await self._start_steam(appid, offline, session_env)
+            if offline_requested:
+                await self._start_steam(appid, False, session_env, reinject=False)
+                asyncio.create_task(
+                    self._finish_offline_switch(
+                        steamid, username, appid, session_env, str(backup_dir)
+                    )
+                )
+                return {"success": True, "pending_offline": True}
+
+            return await self._start_steam(appid, False, session_env, reinject=True)
 
         except Exception as e:
             decky.logger.error(f"Error switching user: {e}")
@@ -533,7 +657,22 @@ class Plugin:
                 )
             await asyncio.sleep(1)
 
-    async def _start_steam(self, appid: str = None, offline: bool = False, session_env: dict = None):
+    def _schedule_reinject(self):
+        """Restart the Decky loader once so it injects into the new Steam client."""
+        try:
+            subprocess.Popen(
+                ['/usr/bin/systemd-run', '--collect', '--on-active=15',
+                 f'--unit=decky-reinject-{int(time.time())}',
+                 '/usr/bin/systemctl', 'restart', 'plugin_loader'],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+            )
+            decky.logger.info("Scheduled Decky loader re-inject")
+        except Exception as e:
+            decky.logger.warn(f"Failed to schedule Decky re-inject: {e}")
+
+    async def _start_steam(self, appid: str = None, offline: bool = False, session_env: dict = None, reinject: bool = True):
         """Start Steam after the user files have been written. Optionally launch a game."""
         try:
             decky.logger.info(f"Starting Steam. AppID to launch: {appid}, offline: {offline}")
@@ -572,21 +711,8 @@ class Plugin:
                            stderr=subprocess.DEVNULL,
                            start_new_session=True)
 
-            # Decky's CEF socket belongs to the Steam instance we just stopped.
-            # Give the new client time to bring CEF up, then restart the loader
-            # once so it re-injects the Decky UI.
-            try:
-                subprocess.Popen(
-                    ['/usr/bin/systemd-run', '--collect', '--on-active=15',
-                     f'--unit=decky-reinject-{int(time.time())}',
-                     '/usr/bin/systemctl', 'restart', 'plugin_loader'],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    start_new_session=True,
-                )
-                decky.logger.info("Scheduled Decky loader re-inject")
-            except Exception as e:
-                decky.logger.warn(f"Failed to schedule Decky re-inject: {e}")
+            if reinject:
+                self._schedule_reinject()
 
             decky.logger.info("Steam restart initiated")
             return {"success": True}
