@@ -197,10 +197,12 @@ class Plugin:
                 timestamp_match = re.search(r'"Timestamp"\s+"([^"]+)"', user_data, re.IGNORECASE)
                 
                 if account_match:
+                    account_name = account_match.group(1).strip()
+                    persona_name = (persona_match.group(1) if persona_match else account_match.group(1)).strip()
                     users.append({
-                        'steamid': str(steamid),
-                        'accountName': account_match.group(1),
-                        'personaName': persona_match.group(1) if persona_match else account_match.group(1),
+                        'steamid': str(steamid).strip(),
+                        'accountName': account_name,
+                        'personaName': persona_name,
                         'mostRecent': (recent_match.group(1) == "1") if recent_match else False,
                         'timestamp': int(timestamp_match.group(1)) if timestamp_match else 0
                     })
@@ -330,6 +332,8 @@ class Plugin:
     async def switch_user(self, steamid: str, username: str, appid: str = None, offline: bool = True):
         """Switch to a different Steam user by modifying registry.vdf and loginusers.vdf"""
         try:
+            steamid = str(steamid).strip()
+            username = username.strip()
             decky.logger.info(
                 f"Switching to user: {username} (steamid: {steamid}, offline: {offline})"
             )
@@ -397,12 +401,27 @@ class Plugin:
                     content,
                     flags=re.IGNORECASE
                 )
+                content = re.sub(
+                    r'("MostRecent"\s+)"1"',
+                    r'\1"0"',
+                    content,
+                    flags=re.IGNORECASE
+                )
 
                 def set_user_flags(match):
                     block = match.group(0)
                     block = re.sub(r'("mostrecent"\s+)"0"', r'\1"1"', block, flags=re.IGNORECASE)
                     block = re.sub(r'("AllowAutoLogin"\s+)"0"', r'\1"1"', block, flags=re.IGNORECASE)
                     block = re.sub(r'("AutoLogin"\s+)"0"', r'\1"1"', block, flags=re.IGNORECASE)
+                    block = re.sub(r'("MostRecent"\s+)"0"', r'\1"1"', block, flags=re.IGNORECASE)
+
+                    missing_flags = {}
+                    for key in ("AllowAutoLogin", "MostRecent"):
+                        if not re.search(rf'"{key}"', block, re.IGNORECASE):
+                            missing_flags[key] = "1"
+                    if missing_flags:
+                        block = _insert_vdf_fields(block, missing_flags)
+
                     block = _set_offline_fields(block, offline)
                     return block
                 
@@ -428,7 +447,7 @@ class Plugin:
                 except Exception as e:
                     decky.logger.warn(f"Failed to chown loginusers.vdf: {e}")
             
-            return await self._start_steam(appid, offline, session_env)
+            return await self._start_steam(appid, offline, session_env, username)
 
         except Exception as e:
             decky.logger.error(f"Error switching user: {e}")
@@ -499,7 +518,7 @@ class Plugin:
                 )
             await asyncio.sleep(1)
 
-    async def _start_steam(self, appid: str = None, offline: bool = False, session_env: dict = None):
+    async def _start_steam(self, appid: str = None, offline: bool = False, session_env: dict = None, username: str = None):
         """Start Steam after the user files have been written. Optionally launch a game."""
         try:
             decky.logger.info(f"Starting Steam. AppID to launch: {appid}, offline: {offline}")
@@ -529,6 +548,8 @@ class Plugin:
 
             launcher = '/usr/bin/bazzite-steam' if Path('/usr/bin/bazzite-steam').exists() else 'steam'
             cmd = ['/usr/bin/sudo', '-u', STEAM_USER, 'env'] + env_args + [launcher]
+            if username:
+                cmd.extend(['-login', username])
             if offline:
                 cmd.append('-offline')
 
