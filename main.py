@@ -447,7 +447,7 @@ class Plugin:
                 except Exception as e:
                     decky.logger.warn(f"Failed to chown loginusers.vdf: {e}")
             
-            return await self._start_steam(appid, offline, session_env, username)
+            return await self._start_steam(appid, offline, session_env)
 
         except Exception as e:
             decky.logger.error(f"Error switching user: {e}")
@@ -518,7 +518,7 @@ class Plugin:
                 )
             await asyncio.sleep(1)
 
-    async def _start_steam(self, appid: str = None, offline: bool = False, session_env: dict = None, username: str = None):
+    async def _start_steam(self, appid: str = None, offline: bool = False, session_env: dict = None):
         """Start Steam after the user files have been written. Optionally launch a game."""
         try:
             decky.logger.info(f"Starting Steam. AppID to launch: {appid}, offline: {offline}")
@@ -548,8 +548,6 @@ class Plugin:
 
             launcher = '/usr/bin/bazzite-steam' if Path('/usr/bin/bazzite-steam').exists() else 'steam'
             cmd = ['/usr/bin/sudo', '-u', STEAM_USER, 'env'] + env_args + [launcher]
-            if username:
-                cmd.extend(['-login', username])
             if offline:
                 cmd.append('-offline')
 
