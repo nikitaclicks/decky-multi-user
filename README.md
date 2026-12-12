@@ -7,6 +7,7 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for S
 - **Quick Account Switching**: Switch between Steam accounts directly from the Quick Access Menu
 - **Smart Game Detection**: Detects when a game is owned by a different account and offers one-click switching
 - **Switch & Play**: Automatically launches games after switching to the correct account
+- **Offline Switching**: Optionally start the target account in Steam's offline mode (enabled by default)
 - **No More "Borrow" Dialogs**: Bypass the tedious borrow button when accessing Family Shared games on the same device
 
 ## Screenshots
@@ -58,11 +59,20 @@ pnpm run watch
 # See .vscode/tasks.json for available tasks
 ```
 
+## Offline mode
+
+The plugin panel has a **Switch in offline mode** toggle (on by default). When enabled, switching an account:
+
+- sets `WantsOfflineMode` and `SkipOfflineModeWarning` for the target account in `loginusers.vdf`
+- starts Steam with `-offline`
+
+This is Steam's own offline mode. It does **not** bypass Family View, parental controls, or Family Sharing rules, and games that require an online connection may not start.
+
 ## How It Works
 
 The plugin works by:
 1. Reading Steam's `loginusers.vdf` to enumerate available accounts
-2. Modifying `registry.vdf` to set the AutoLoginUser for switching
+2. Modifying `registry.vdf` and `loginusers.vdf` (including the optional offline flags) to switch accounts
 3. Restarting Steam to apply the account change
 4. Optionally queuing a game launch after the switch completes
 

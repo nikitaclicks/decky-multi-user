@@ -46,6 +46,42 @@ STEAM_USER = get_steam_user()
 STEAM_HOME = Path(f"/home/{STEAM_USER}")
 
 
+def _insert_vdf_fields(block: str, fields: dict) -> str:
+    """Insert key/value fields before the closing brace of a VDF block."""
+    close = block.rfind("}")
+    if close == -1:
+        return block
+
+    indent = "\t\t\t"
+    for line in reversed(block[:close].splitlines()):
+        if line.strip():
+            match = re.match(r'^(\s*)"', line)
+            if match:
+                indent = match.group(1)
+            break
+
+    additions = "".join(f'\n{indent}"{key}"\t\t"{value}"' for key, value in fields.items())
+    return block[:close].rstrip() + additions + "\n" + block[close:]
+
+
+def _set_offline_fields(block: str, offline: bool) -> str:
+    """Set WantsOfflineMode/SkipOfflineModeWarning on one loginusers.vdf block."""
+    value = "1" if offline else "0"
+    missing = {}
+
+    for key in ("WantsOfflineMode", "SkipOfflineModeWarning"):
+        pattern = rf'("{key}"\s+)"[^"]*"'
+        if re.search(pattern, block, re.IGNORECASE):
+            block = re.sub(pattern, rf'\g<1>"{value}"', block, flags=re.IGNORECASE)
+        elif offline:
+            missing[key] = value
+
+    if missing:
+        block = _insert_vdf_fields(block, missing)
+
+    return block
+
+
 class Plugin:
     # Paths are determined dynamically based on the Steam user
     STEAM_CONFIG_PATH = STEAM_HOME / ".local/share/Steam/config"
@@ -284,10 +320,12 @@ class Plugin:
                 
         return owners
 
-    async def switch_user(self, steamid: str, username: str, appid: str = None):
+    async def switch_user(self, steamid: str, username: str, appid: str = None, offline: bool = True):
         """Switch to a different Steam user by modifying registry.vdf and loginusers.vdf"""
         try:
-            decky.logger.info(f"Switching to user: {username} (steamid: {steamid})")
+            decky.logger.info(
+                f"Switching to user: {username} (steamid: {steamid}, offline: {offline})"
+            )
             
             if self.REGISTRY_VDF.exists():
                 decky.logger.info(f"Modifying registry.vdf at {self.REGISTRY_VDF}")
@@ -346,6 +384,7 @@ class Plugin:
                     block = match.group(0)
                     block = re.sub(r'("mostrecent"\s+)"0"', r'\1"1"', block, flags=re.IGNORECASE)
                     block = re.sub(r'("AllowAutoLogin"\s+)"0"', r'\1"1"', block, flags=re.IGNORECASE)
+                    block = _set_offline_fields(block, offline)
                     return block
                 
                 content = re.sub(
@@ -370,17 +409,17 @@ class Plugin:
                 except Exception as e:
                     decky.logger.warn(f"Failed to chown loginusers.vdf: {e}")
             
-            return await self.restart_steam(appid)
-            
+            return await self.restart_steam(appid, username, offline)
+
         except Exception as e:
             decky.logger.error(f"Error switching user: {e}")
             decky.logger.exception("Full stack trace:")
             return {"success": False, "error": str(e)}
 
-    async def restart_steam(self, appid: str = None, username: str = None):
+    async def restart_steam(self, appid: str = None, username: str = None, offline: bool = False):
         """Restart Steam to apply user changes. Optionally launch a game."""
         try:
-            decky.logger.info(f"Restarting Steam. AppID to launch: {appid}")
+            decky.logger.info(f"Restarting Steam. AppID to launch: {appid}, offline: {offline}")
             
             subprocess.run(['killall', '-9', 'steam'], check=False)
             subprocess.run(['killall', '-9', 'steamwebhelper'], check=False)
@@ -391,6 +430,8 @@ class Plugin:
                 self._save_pending_launch(appid)
             
             cmd = ['steam']
+            if offline:
+                cmd.append('-offline')
 
             decky.logger.info(f"Starting Steam with: {' '.join(cmd)}")
             subprocess.Popen(cmd, 
