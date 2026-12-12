@@ -538,6 +538,22 @@ class Plugin:
                            stderr=subprocess.DEVNULL,
                            start_new_session=True)
 
+            # Decky's CEF socket belongs to the Steam instance we just stopped.
+            # Give the new client time to bring CEF up, then restart the loader
+            # once so it re-injects the Decky UI.
+            try:
+                subprocess.Popen(
+                    ['/usr/bin/systemd-run', '--collect', '--on-active=15',
+                     f'--unit=decky-reinject-{int(time.time())}',
+                     '/usr/bin/systemctl', 'restart', 'plugin_loader'],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+                decky.logger.info("Scheduled Decky loader re-inject")
+            except Exception as e:
+                decky.logger.warn(f"Failed to schedule Decky re-inject: {e}")
+
             decky.logger.info("Steam restart initiated")
             return {"success": True}
 
