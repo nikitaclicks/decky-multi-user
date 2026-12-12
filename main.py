@@ -430,6 +430,47 @@ class Plugin:
             decky.logger.exception("Full stack trace:")
             return {"success": False, "error": str(e)}
 
+    def _read_session_env(self):
+        """Read the graphical session environment from a process of the Steam user."""
+        env = {}
+        wanted = (
+            'DISPLAY',
+            'WAYLAND_DISPLAY',
+            'DBUS_SESSION_BUS_ADDRESS',
+            'XDG_RUNTIME_DIR',
+            'XAUTHORITY',
+        )
+
+        for name in ('gamescope', 'gamescope-wl', 'steam', 'bazzite-steam', 'plasmashell'):
+            pids = subprocess.run(
+                ['/usr/bin/pgrep', '-u', STEAM_USER, '-x', name],
+                capture_output=True,
+                text=True,
+                check=False,
+            ).stdout.split()
+            for pid in pids:
+                try:
+                    with open(f'/proc/{pid}/environ', 'rb') as handle:
+                        data = handle.read()
+                except OSError:
+                    continue
+                for item in data.split(b'\0'):
+                    if b'=' not in item:
+                        continue
+                    key, value = item.split(b'=', 1)
+                    key = key.decode(errors='ignore')
+                    value = value.decode(errors='ignore')
+                    if key in wanted and value:
+                        env.setdefault(key, value)
+                if {'DISPLAY', 'WAYLAND_DISPLAY'} <= env.keys():
+                    return env
+
+        for key in wanted:
+            value = os.environ.get(key)
+            if value and key not in env:
+                env[key] = value
+        return env
+
     async def _stop_steam(self):
         """Stop every Steam process/wrapper so only one clean instance can start."""
         subprocess.run(['/usr/bin/steam', '-shutdown'], check=False)
@@ -458,6 +499,7 @@ class Plugin:
         try:
             decky.logger.info(f"Restarting Steam. AppID to launch: {appid}, offline: {offline}")
 
+            session_env = self._read_session_env()
             await self._stop_steam()
 
             if appid:
@@ -468,14 +510,15 @@ class Plugin:
             except KeyError:
                 uid = 1000
 
+            runtime_dir = session_env.get('XDG_RUNTIME_DIR') or f'/run/user/{uid}'
             env_args = [
                 f'HOME={STEAM_HOME}',
                 f'USER={STEAM_USER}',
                 f'LOGNAME={STEAM_USER}',
-                f'XDG_RUNTIME_DIR=/run/user/{uid}',
+                f'XDG_RUNTIME_DIR={runtime_dir}',
             ]
-            for var in ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS'):
-                value = os.environ.get(var)
+            for var in ('DISPLAY', 'WAYLAND_DISPLAY', 'DBUS_SESSION_BUS_ADDRESS', 'XAUTHORITY'):
+                value = session_env.get(var) or os.environ.get(var)
                 if value:
                     env_args.append(f'{var}={value}')
 
