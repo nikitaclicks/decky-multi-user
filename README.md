@@ -7,8 +7,7 @@ A [Decky Loader](https://github.com/SteamDeckHomebrew/decky-loader) plugin for S
 - **Quick Account Switching**: Switch between Steam accounts directly from the Quick Access Menu
 - **Smart Game Detection**: Detects when a game is owned by a different account and offers one-click switching
 - **Switch & Play**: Automatically launches games after switching to the correct account
-- **Safe Offline Switching**: Logs the target account in online first, then restarts offline; rolls back online if either step fails
-- **No More "Borrow" Dialogs**: Bypass the tedious borrow button when accessing Family Shared games on the same device
+- **Offline Switching**: Confirms the online login before asking Steam to restart offline. Steam still handles authentication and game licenses.
 
 ## Screenshots
 
@@ -63,13 +62,12 @@ pnpm run watch
 
 The **Switch offline safely** toggle (on by default) uses two phases:
 
-1. Start the target account **online** and wait until Steam reports it is logged in.
-2. Restart Steam with `-offline` and verify the target account again.
+1. Start Steam **online** and wait for both the target SteamID's completed connection and a successful UI login. A connection alone does not mean Steam has finished signing in.
+2. Restart Steam with `-offline` and verify offline startup, UI success and the exact account name from this restart.
 
-If either phase fails, the previous account is restored and started online, so
-Steam is never left stranded at the login screen. This does **not** bypass
-Family View, parental controls, or Family Sharing rules; an account without a
-valid offline ticket will be rolled back online.
+Only one switch can run at a time. Switch & Play queues the game after the requested mode is confirmed and checks the account and mode again before launching. The startup account chooser is temporarily disabled during the switch. After the final restart the Decky frontend asks Steam to restore the saved preference.
+
+Missing logs can prevent a switch. If login cannot be confirmed in time, the plugin cancels the game launch and attempts to restore the previous account online. Recovery depends on Steam starting successfully, and restoring the chooser depends on Decky and the Steam settings API becoming available. Steam may still require manual sign-in. Family View, parental controls, offline eligibility and Family Sharing rules still apply.
 
 ## How It Works
 

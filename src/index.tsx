@@ -12,7 +12,7 @@ import {
 } from "@decky/ui";
 import { definePlugin, callable, routerHook, fetchNoCors } from "@decky/api";
 import { FaUsers, FaUserCircle, FaSyncAlt } from "react-icons/fa";
-import { useState, useEffect, ReactElement } from "react";
+import { useState, useEffect, useRef, ReactElement } from "react";
 
 interface SteamUser {
   steamid: string;
@@ -31,6 +31,33 @@ const switchUser = callable<[string, string, string?, boolean?], { success: bool
 
 // Check for pending game launch - called when frontend loads
 const triggerPendingLaunch = callable<[], void>("trigger_pending_launch");
+
+// Restore the user's "ask which account at startup" setting after a switch
+const getChooserRestore = callable<[], string | null>("get_user_chooser_restore");
+const clearChooserRestore = callable<[], boolean>("clear_user_chooser_restore");
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+
+// `always_show_user_chooser` is CMsgClientSettings field 20 (bool):
+// 0xA0 0x01 0x00 -> "oAEA" (off), 0xA0 0x01 0x01 -> "oAEB" (on).
+async function restoreUserChooserIfNeeded() {
+  // Injection can precede either the final login or the Steam settings API.
+  for (let attempt = 0; attempt < 120; attempt++) {
+    try {
+      const value = await getChooserRestore();
+      if (value === null) return;
+      const settings = (globalThis as any).SteamClient?.Settings;
+      if ((value === "0" || value === "1") && settings?.SetSetting) {
+        const ok = await settings.SetSetting(value === "1" ? "oAEB" : "oAEA");
+        if (ok !== false && await clearChooserRestore()) return;
+      }
+    } catch (e) {
+      console.error("[MultiUser] Failed to restore AlwaysShowUserChooser:", e);
+    }
+    await sleep(1000);
+  }
+  console.warn("[MultiUser] Gave up restoring AlwaysShowUserChooser");
+}
 
 // Settings management
 const getSetting = callable<[string, any], any>("get_setting");
@@ -85,9 +112,9 @@ function Content() {
       }
       const result = await switchUser(user.steamid, user.accountName, undefined, switchOffline);
       if (result.success) {
-        loadUsers();
+        await loadUsers();
       } else {
-        console.error("[MultiUser] Error switching user:", result.error);
+        setErrorHeader(result.error || "Switch failed");
       }
     } catch (error) {
       console.error("[MultiUser] Error switching user:", error);
@@ -269,6 +296,7 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
   const [showConfirmation, setShowConfirmation] = useState<boolean>(true);
   const [switchOffline, setSwitchOffline] = useState<boolean>(true);
   const [isSwitching, setIsSwitching] = useState<boolean>(false);
+  const switchRequested = useRef(false);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -425,18 +453,18 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
   }, [appId]);
 
   const handleOwnerClick = () => {
-      if (!targetId || !targetName || !targetAccountName) return;
-
-      const doSwitchAndPlay = async (disableConfirmation?: boolean) => {
+      if (!targetId || !targetName || !targetAccountName || switchRequested.current) return;
+      // Controller activation and a click can arrive before React renders again.
+      switchRequested.current = true;
+      const doSwitchAndPlay = async () => {
+        setIsSwitching(true);
         try {
-          if (disableConfirmation) {
-            await setSetting(SETTING_SHOW_CONFIRMATION, false);
-            setShowConfirmation(false);
-          }
-          setIsSwitching(true);
-          switchUser(targetId, targetAccountName, appId, switchOffline);
+          const result = await switchUser(targetId, targetAccountName, appId, switchOffline);
+          if (!result.success) console.error("[MultiUser] Switch failed:", result.error);
         } catch (e) {
           console.error("[MultiUser] Switch exception:", e);
+        } finally {
+          switchRequested.current = false;
           setIsSwitching(false);
         }
       };
@@ -453,7 +481,7 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
             strOKButtonText="Switch User & Play"
             strCancelButtonText="Cancel"
             onOK={() => doSwitchAndPlay()}
-            onCancel={() => {}}
+            onCancel={() => { switchRequested.current = false; }}
         >
           <Focusable style={{ marginTop: "16px", display: "flex", alignItems: "center", gap: "8px" }}>
             <input 
@@ -514,7 +542,10 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
       {targetId && (
         <Focusable onActivate={handleOwnerClick}>
           <div
-            onClick={handleOwnerClick}
+            onClick={(event) => {
+              event.stopPropagation();
+              handleOwnerClick();
+            }}
             onMouseEnter={(e) => e.currentTarget.style.backgroundColor = "#2b5a83"}
             onMouseLeave={(e) => e.currentTarget.style.backgroundColor = "#1a9fff"}
             style={{
@@ -571,7 +602,7 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
   );
 };
 
-const wrappedTypeCache = new WeakMap<object, object>();
+const wrappedTypeCache = new WeakMap<object, ReactElement["type"]>();
 
 const injectOwnerLabel = (ret2: ReactElement, appIdStr: string) => {
     const ret2Props = ret2.props as { children?: Array<{ props?: { children?: { props?: { children?: ReactElement[] } } } }> };
@@ -665,6 +696,9 @@ const patchAppPage = () => {
 export default definePlugin(() => {
   // Check for pending game launch immediately when plugin loads (after Steam restart)
   triggerPendingLaunch().catch(e => console.error("[MultiUser] Pending launch check failed:", e));
+
+  // Restore the account chooser preference saved by the last switch.
+  restoreUserChooserIfNeeded().catch(e => console.error("[MultiUser] Chooser restore failed:", e));
 
   // Inject CSS animation for spinning icon
   const styleId = "decky-multi-user-styles";

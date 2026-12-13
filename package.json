@@ -1,12 +1,12 @@
 {
   "name": "decky-multi-user",
-  "version": "1.4.0",
+  "version": "1.4.2",
   "description": "A Decky plugin to quickly switch accounts from the library.",
   "type": "module",
   "scripts": {
     "build": "rollup -c",
     "watch": "rollup -c -w",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "test": "python3 -m unittest test_switch_logs.py"
   },
   "repository": {
     "type": "git",
