@@ -13,6 +13,7 @@ import {
 import { definePlugin, callable, routerHook, fetchNoCors } from "@decky/api";
 import { FaUsers, FaUserCircle, FaSyncAlt } from "react-icons/fa";
 import { useState, useEffect, useRef, ReactElement } from "react";
+import { switchUser, switchPrompt, watchSwitch, cancelSwitch, pendingSwitch, currentPlayer } from './switch';
 
 interface SteamUser {
   steamid: string;
@@ -27,37 +28,6 @@ const getUsers = callable<[], SteamUser[]>("get_users");
 const getCurrentUser = callable<[], SteamUser | null>("get_current_user");
 const getGameOwner = callable<[string], { last_owner?: string; installed_by?: string } | null>("get_game_owner");
 const getLocalOwners = callable<[string], string[]>("get_local_owners");
-const switchUser = callable<[string, string, string?, boolean?], { success: boolean; error?: string }>("switch_user");
-
-// Check for pending game launch - called when frontend loads
-const triggerPendingLaunch = callable<[], void>("trigger_pending_launch");
-
-// Restore the user's "ask which account at startup" setting after a switch
-const getChooserRestore = callable<[], string | null>("get_user_chooser_restore");
-const clearChooserRestore = callable<[], boolean>("clear_user_chooser_restore");
-
-const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
-
-// `always_show_user_chooser` is CMsgClientSettings field 20 (bool):
-// 0xA0 0x01 0x00 -> "oAEA" (off), 0xA0 0x01 0x01 -> "oAEB" (on).
-async function restoreUserChooserIfNeeded() {
-  // Injection can precede either the final login or the Steam settings API.
-  for (let attempt = 0; attempt < 120; attempt++) {
-    try {
-      const value = await getChooserRestore();
-      if (value === null) return;
-      const settings = (globalThis as any).SteamClient?.Settings;
-      if ((value === "0" || value === "1") && settings?.SetSetting) {
-        const ok = await settings.SetSetting(value === "1" ? "oAEB" : "oAEA");
-        if (ok !== false && await clearChooserRestore()) return;
-      }
-    } catch (e) {
-      console.error("[MultiUser] Failed to restore AlwaysShowUserChooser:", e);
-    }
-    await sleep(1000);
-  }
-  console.warn("[MultiUser] Gave up restoring AlwaysShowUserChooser");
-}
 
 // Settings management
 const getSetting = callable<[string, any], any>("get_setting");
@@ -75,6 +45,8 @@ function Content() {
   const [switching, setSwitching] = useState(false);
   const [showConfirmation, setShowConfirmation] = useState(true);
   const [switchOffline, setSwitchOffline] = useState(true);
+  const [pendingId, setPendingId] = useState<string>();
+  const live = currentPlayer();
 
   const loadUsers = async () => {
     setLoading(true);
@@ -87,7 +59,9 @@ function Content() {
         getSetting(SETTING_SWITCH_OFFLINE, true)
       ]);
       setUsers(usersData || []);
-      setCurrentUser(currentUserData);
+      const live = currentPlayer();
+      setCurrentUser(live ? usersData.find(u => u.steamid === live.id) ?? null : currentUserData);
+      setPendingId((await pendingSwitch())?.id);
       setShowConfirmation(confirmationSetting !== false);
       setSwitchOffline(offlineSetting !== false);
     } catch (error: any) {
@@ -102,20 +76,10 @@ function Content() {
     loadUsers();
   }, []);
 
-  const doSwitch = async (user: SteamUser, disableConfirmation?: boolean) => {
+  const doSwitch = async (user: SteamUser) => {
     setSwitching(true);
     try {
-      // If user chose "Don't ask again", save the setting
-      if (disableConfirmation) {
-        await setSetting(SETTING_SHOW_CONFIRMATION, false);
-        setShowConfirmation(false);
-      }
-      const result = await switchUser(user.steamid, user.accountName, undefined, switchOffline);
-      if (result.success) {
-        await loadUsers();
-      } else {
-        setErrorHeader(result.error || "Switch failed");
-      }
+      await switchUser(user.steamid, '', switchOffline);
     } catch (error) {
       console.error("[MultiUser] Error switching user:", error);
     } finally {
@@ -128,8 +92,8 @@ function Content() {
       return;
     }
 
-    // Skip confirmation if disabled
-    if (!showConfirmation) {
+    // An old confirmation preference does not cover a possible online sign-in.
+    if (!switchOffline && !showConfirmation) {
       doSwitch(user);
       return;
     }
@@ -137,13 +101,13 @@ function Content() {
     showModal(
       <ConfirmModal
         strTitle="Switch User"
-        strDescription={`Switch to ${user.personaName}? Steam will restart${switchOffline ? " and switch to offline" : ""}.`}
+        strDescription={switchPrompt(user.personaName, switchOffline)}
         strOKButtonText="Switch"
         strCancelButtonText="Cancel"
         onOK={() => doSwitch(user)}
         onCancel={() => {}}
       >
-        <Focusable style={{ marginTop: "16px", display: "flex", alignItems: "center", gap: "8px" }}>
+        {!switchOffline && <Focusable style={{ marginTop: "16px", display: "flex", alignItems: "center", gap: "8px" }}>
           <input 
             type="checkbox" 
             id="dontAskAgain"
@@ -158,7 +122,7 @@ function Content() {
           <label htmlFor="dontAskAgain" style={{ opacity: 0.8, fontSize: "13px" }}>
             Don't ask again
           </label>
-        </Focusable>
+        </Focusable>}
       </ConfirmModal>
     );
   };
@@ -213,11 +177,19 @@ function Content() {
               <div style={{ fontWeight: "bold" }}>{currentUser.personaName}</div>
               <div style={{ fontSize: "0.8em", opacity: 0.6 }}>@{currentUser.accountName}</div>
             </div>
-            <div style={{ fontSize: "0.75em", color: "#4CAF50", fontWeight: "bold" }}>ACTIVE</div>
+            <div style={{ fontSize: "0.75em", color: "#4CAF50", fontWeight: "bold" }}>
+              {live?.id === currentUser.steamid ? (live.offline ? '离线' : '在线') : '最近使用'}
+            </div>
           </div>
         </PanelSectionRow>
       )}
 
+      {pendingId && <PanelSectionRow>
+        <ButtonItem layout="below" onClick={async () => {
+          await cancelSwitch(pendingId);
+          setPendingId(undefined);
+        }}>取消后续离线和游戏启动</ButtonItem>
+      </PanelSectionRow>}
       {otherUsers.length > 0 && (
         <>
           <PanelSectionRow>
@@ -267,8 +239,8 @@ function Content() {
 
       <PanelSectionRow>
         <ToggleField
-          label="Confirm before switching"
-          description="Show confirmation dialog when switching accounts"
+          label="普通切号前确认"
+          description="自动离线切号始终会提示可能先上线。"
           checked={showConfirmation}
           onChange={handleToggleConfirmation}
         />
@@ -276,8 +248,8 @@ function Content() {
 
       <PanelSectionRow>
         <ToggleField
-          label="Switch offline safely"
-          description="Log in online first, then restart offline; roll back online if it fails"
+          label="切换后自动进入离线模式"
+          description="系统保持联网。目标账号可能先上线，再自动转离线。切换并玩会等到确认离线才启动游戏。"
           checked={switchOffline}
           onChange={handleToggleOffline}
         />
@@ -304,7 +276,7 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
     const fetchOwner = async () => {
       try {
         setShouldShow(false);
-        const [ownerData, currentUser, allUsers, localOwnersIds, confirmSetting, offlineSetting] = await Promise.all([
+        const [ownerData, recent, allUsers, localOwnersIds, confirmSetting, offlineSetting] = await Promise.all([
             getGameOwner(appId),
             getCurrentUser(),
             getUsers(),
@@ -313,6 +285,8 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
             getSetting(SETTING_SWITCH_OFFLINE, true)
         ]);
 
+        const live = currentPlayer();
+        const currentUser = live ? allUsers.find(u => u.steamid === live.id) : recent;
         setShowConfirmation(confirmSetting !== false);
         setSwitchOffline(offlineSetting !== false);
 
@@ -459,8 +433,7 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
       const doSwitchAndPlay = async () => {
         setIsSwitching(true);
         try {
-          const result = await switchUser(targetId, targetAccountName, appId, switchOffline);
-          if (!result.success) console.error("[MultiUser] Switch failed:", result.error);
+          await switchUser(targetId, appId, switchOffline);
         } catch (e) {
           console.error("[MultiUser] Switch exception:", e);
         } finally {
@@ -469,7 +442,7 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
         }
       };
 
-      if (!showConfirmation) {
+      if (!switchOffline && !showConfirmation) {
         doSwitchAndPlay();
         return;
       }
@@ -477,13 +450,13 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
       showModal(
         <ConfirmModal
             strTitle="Switch Account"
-            strDescription={`Switch to ${targetName} to play this game? Steam will restart${switchOffline ? " and switch to offline" : ""}, then launch the game.`}
+            strDescription={switchPrompt(targetName, switchOffline, true)}
             strOKButtonText="Switch User & Play"
             strCancelButtonText="Cancel"
             onOK={() => doSwitchAndPlay()}
             onCancel={() => { switchRequested.current = false; }}
         >
-          <Focusable style={{ marginTop: "16px", display: "flex", alignItems: "center", gap: "8px" }}>
+          {!switchOffline && <Focusable style={{ marginTop: "16px", display: "flex", alignItems: "center", gap: "8px" }}>
             <input 
               type="checkbox" 
               id="dontAskAgainGame"
@@ -498,7 +471,7 @@ const OwnerLabel = ({ appId }: { appId: string; [key: string]: unknown }) => {
             <label htmlFor="dontAskAgainGame" style={{ opacity: 0.8, fontSize: "13px" }}>
               Don't ask again
             </label>
-          </Focusable>
+          </Focusable>}
         </ConfirmModal>
       );
   };
@@ -642,7 +615,11 @@ const patchAppPage = () => {
     return routerHook.addPatch(
         '/library/app/:appid',
         (props: { path: string; children: ReactElement }) => {
-            let renderAppId: string | null = null;
+            // Cached component types are shared by multiple library pages.
+            const injectCurrentGame = (args: Record<string, unknown>[], ret: ReactElement) => {
+                const overview = args[0]?.overview as { appid?: string | number } | undefined;
+                return overview?.appid && ret ? injectOwnerLabel(ret, String(overview.appid)) : ret;
+            };
 
             afterPatch(
                 props.children.props,
@@ -652,8 +629,6 @@ const patchAppPage = () => {
                      const overview = ret1Props.children?.props?.overview;
                      const appId = overview?.appid;
                      if (!appId) return ret1;
-
-                     renderAppId = appId.toString();
 
                      const childrenEl = (ret1.props as { children: ReactElement }).children;
                      const origType = childrenEl.type;
@@ -665,25 +640,13 @@ const patchAppPage = () => {
                              wrappedType = childrenEl.type;
                              wrappedTypeCache.set(origType, wrappedType);
                              
-                             afterPatch(
-                                 wrappedType,
-                                 'type',
-                                 (_1: Record<string, unknown>[], ret2: ReactElement) => {
-                                     return injectOwnerLabel(ret2, renderAppId!);
-                                 }
-                             );
+                             afterPatch(wrappedType, 'type', injectCurrentGame);
                          } else {
                              childrenEl.type = wrappedType;
                          }
                      } else {
                          wrapReactType(childrenEl);
-                         afterPatch(
-                             childrenEl.type,
-                             'type',
-                             (_1: Record<string, unknown>[], ret2: ReactElement) => {
-                                 return injectOwnerLabel(ret2, renderAppId!);
-                             }
-                         );
+                         afterPatch(childrenEl.type, 'type', injectCurrentGame);
                      }
                      return ret1;
                 }
@@ -694,11 +657,7 @@ const patchAppPage = () => {
 };
 
 export default definePlugin(() => {
-  // Check for pending game launch immediately when plugin loads (after Steam restart)
-  triggerPendingLaunch().catch(e => console.error("[MultiUser] Pending launch check failed:", e));
-
-  // Restore the account chooser preference saved by the last switch.
-  restoreUserChooserIfNeeded().catch(e => console.error("[MultiUser] Chooser restore failed:", e));
+  const stopWatching = watchSwitch();
 
   // Inject CSS animation for spinning icon
   const styleId = "decky-multi-user-styles";
@@ -754,6 +713,7 @@ export default definePlugin(() => {
     icon: <FaUsers />,
     // The function triggered when your plugin unloads
     onDismount() {
+        stopWatching();
         if (patchInterval) clearInterval(patchInterval);
         
         // Remove injected styles
