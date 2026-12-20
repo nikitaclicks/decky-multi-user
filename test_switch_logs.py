@@ -28,6 +28,7 @@ class SwitchTests(unittest.IsolatedAsyncioTestCase):
         self.path.write_text(self.data)
         self.settings = self.enterContext(patch.object(module.settings, 'getSetting', return_value=True))
         self.proc = self.enterContext(patch.object(asyncio, 'create_subprocess_exec', side_effect=AssertionError))
+        self.enterContext(patch.object(self.p, '_running_games', return_value=[]))
 
     def tearDown(self):
         self.assertEqual(self.path.read_text(), self.data)
@@ -91,6 +92,32 @@ class SwitchTests(unittest.IsolatedAsyncioTestCase):
         await self.begin()
         await self.p._unload()
         self.assertIsNone(await self.p.pending_switch())
+
+    async def test_running_game_or_runtime_blocks_prepare(self):
+        for process in ('wineserver', 'explorer.exe', 'game'):
+            with patch.object(self.p, '_running_games', return_value=[process]):
+                result = await self.p.prepare_switch(SOURCE, TARGET, '42', True)
+            self.assertIn('error', result)
+            self.assertIsNone(await self.p.pending_switch())
+
+    def test_scanner_detects_wine_and_steam_library_but_not_idle_steam(self):
+        root = tempfile.TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        proc = Path(root.name)
+        for pid, comm, cmd in [
+            ('101', 'wineserver', ''),
+            ('102', 'explorer.exe', ''),
+            ('103', 'mygame', '/mnt/SteamLibrary/steamapps/common/My Game/game\0'),
+            ('104', 'steam', '/var/home/deck/.local/share/Steam/steamrt64/steam\0-gamepadui\0'),
+            ('105', 'steamwebhelper', '/var/home/deck/.local/share/Steam/steamwebhelper\0'),
+        ]:
+            (proc / pid).mkdir()
+            (proc / pid / 'comm').write_text(comm + '\n')
+            (proc / pid / 'cmdline').write_bytes(cmd.encode())
+        found = module._running_game_processes(__import__('os').getuid(), str(proc))
+        self.assertCountEqual(found, ['wineserver', 'explorer.exe', 'mygame'])
+        self.assertEqual(module._running_game_processes(__import__('os').getuid() + 1, str(proc)), [])
+        self.assertTrue(module._running_game_processes(0, str(proc / 'missing')))
 
     async def test_invalid_input(self):
         for args in [(SOURCE, SOURCE, '', True), (SOURCE, TARGET, '42x', True),

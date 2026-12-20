@@ -33,6 +33,34 @@ except KeyError:
     STEAM_HOME = Path(f'/home/{STEAM_USER}')
 
 
+def _running_game_processes(uid: int, proc_root: str = '/proc'):
+    """Detect game runtimes that Steam's UI may not list (e.g. external Proton games)."""
+    try:
+        entries = list(Path(proc_root).iterdir())
+    except OSError:
+        return ['process-list-unavailable']
+    found = []
+    for entry in entries:
+        if not entry.name.isdecimal():
+            continue
+        try:
+            if entry.stat().st_uid != uid:
+                continue
+            comm = (entry / 'comm').read_text(errors='ignore').strip().lower()
+        except OSError:
+            continue
+        if comm.startswith('wine') or comm.endswith('.exe'):
+            found.append(comm)
+            continue
+        try:
+            cmdline = (entry / 'cmdline').read_bytes().lower()
+        except OSError:
+            continue
+        if any(marker in cmdline for marker in (b'/steamapps/common/', b'/compatdata/', b'/steamapps/proton')):
+            found.append(comm or entry.name)
+    return found
+
+
 class Plugin:
     STEAM_CONFIG_PATH = STEAM_HOME / '.local/share/Steam/config'
     LOGINUSERS_VDF = STEAM_CONFIG_PATH / 'loginusers.vdf'
@@ -44,6 +72,13 @@ class Plugin:
 
     async def _unload(self):
         self._pending = None
+
+    def _running_games(self):
+        try:
+            uid = pwd.getpwnam(STEAM_USER).pw_uid
+        except KeyError:
+            return ['steam-user-unavailable']
+        return _running_game_processes(uid)
 
     async def get_setting(self, key: str, default):
         return settings.getSetting(key, default)
@@ -151,6 +186,8 @@ class Plugin:
             return {'error': '离线开关已变化，请重新打开页面。'}
         if await self.pending_switch():
             return {'error': '已有切换请求，可在插件面板取消。'}
+        if self._running_games():
+            return {'error': '检测到游戏仍在运行。请先完全退出游戏，并等 Steam 加载完成再切换。'}
         self._pending = dict(id=uuid.uuid4().hex, source=source, target=target, phase='login',
                              appid=appid, offline=offline, expires=time.monotonic() + 120)
         decky.logger.info(f'Switch prepared: offline={offline}, play={bool(appid)}')
